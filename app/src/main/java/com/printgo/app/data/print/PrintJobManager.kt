@@ -337,7 +337,11 @@ object PrintJobManager {
         if (req != null) {
             val sheets = SheetLayoutEngine.computeSheets(req.documents, req.settings, false)
             if (sheets.isEmpty()) throw PrintFailure("There is nothing to print. Check the page selection.", false)
-            SheetLayoutEngine.exportToPdf(sheets, req.documents, req.settings, file)
+            SheetLayoutEngine.exportToPdf(sheets, req.documents, req.settings, file) { done, total ->
+                scope.launch {
+                    update(id) { it.copy(statusMessage = "Preparing page $done of $total…", progress = 0.02f + 0.08f * done / total.coerceAtLeast(1)) }
+                }
+            }
             pending.remove(id)
         } else if (!file.exists()) {
             throw PrintFailure("The saved pages are gone. Print it again from the preview.", false)
@@ -479,18 +483,25 @@ object PrintJobManager {
                     else -> plan.kind.label
                 }
                 if (plan.kind != SendKind.PDF) update(job.id) { it.copy(statusMessage = "Rendering pages…", progress = 0.15f, method = "$via • $detail") }
+                val pageProgress: (Int, Int) -> Unit = { done, total ->
+                    scope.launch {
+                        update(job.id) { j ->
+                            j.copy(statusMessage = "Preparing page $done of $total…", progress = 0.15f + 0.05f * done / total.coerceAtLeast(1))
+                        }
+                    }
+                }
                 when (plan.kind) {
                     SendKind.PDF -> payloads += Payload(pdf, "PDF")
                     SendKind.PWG -> {
                         val out = File(appContext.cacheDir, "job_${job.id}.pwg").also { temps += it }
-                        withContext(Dispatchers.Default) { renderPwg(job, pdf, out, plan.dpi, plan.grayscale, duplexOk, rasterCopies) }
+                        withContext(Dispatchers.Default) { renderPwg(job, pdf, out, plan.dpi, plan.grayscale, duplexOk, rasterCopies, pageProgress) }
                         payloads += Payload(out, "PWG raster")
                         opts = opts.copy(printScaling = null, copies = 1)
                     }
                     SendKind.URF -> {
                         val out = File(appContext.cacheDir, "job_${job.id}.urf").also { temps += it }
                         val urfDuplex = duplexOk && (probe == null || probe.urfDuplex || probe.urf.isEmpty())
-                        withContext(Dispatchers.Default) { renderUrf(job, pdf, out, plan.dpi, plan.grayscale, urfDuplex, rasterCopies) }
+                        withContext(Dispatchers.Default) { renderUrf(job, pdf, out, plan.dpi, plan.grayscale, urfDuplex, rasterCopies, pageProgress) }
                         payloads += Payload(out, "AirPrint raster")
                         opts = opts.copy(printScaling = null, copies = 1)
                     }
@@ -539,9 +550,18 @@ object PrintJobManager {
                         )
                     }
                     var lastTick = 0L
+                    var announcedDone = false
                     val progress: (Float) -> Unit = { frac ->
                         val t = now()
-                        if (t - lastTick > 400) {
+                        if (frac >= 0.999f && !announcedDone) {
+                            // Everything is with the printer; many printers answer only once they have read it all.
+                            announcedDone = true
+                            scope.launch {
+                                update(job.id) { j ->
+                                    if (j.status == JobStatus.SENDING) j.copy(statusMessage = "Sent. Waiting for the printer to confirm…", progress = base + span) else j
+                                }
+                            }
+                        } else if (t - lastTick > 400) {
                             lastTick = t
                             scope.launch { update(job.id) { j -> if (j.status == JobStatus.SENDING) j.copy(progress = base + span * frac) else j } }
                         }
@@ -636,6 +656,53 @@ object PrintJobManager {
         sendRaw(job, printer, pdf, lang)
     }
 
+    /**
+     * Renders the job in [lang] and hands it to [send] at the same time (through a [ChunkPipe]): the printer gets
+     * page 1 as soon as it is ready instead of waiting until every page is done. The status shows the page being
+     * sent. If the pages cannot be made, that error is reported, not a connection error.
+     */
+    private suspend fun streamRaw(
+        job: PrintJobEntity, lang: RawLanguage, pdf: File, pjl: Boolean, startProgress: Float,
+        send: suspend (java.io.InputStream) -> Unit
+    ) = kotlinx.coroutines.coroutineScope {
+        val pipe = ChunkPipe()
+        var renderError: Throwable? = null
+        update(job.id) { it.copy(status = JobStatus.SENDING, statusMessage = "Sending to printer…", progress = startProgress) }
+        val producer = launch(Dispatchers.Default) {
+            try {
+                pipe.output.use { os ->
+                    renderRawStream(job, lang, pdf, os, pjl) { done, total ->
+                        val frac = if (total > 0) done.toFloat() / total else 0f
+                        scope.launch {
+                            update(job.id) { j ->
+                                if (j.status == JobStatus.SENDING) j.copy(
+                                    statusMessage = if (done < total) "Sending page $done of $total…" else "Sending the last page…",
+                                    progress = startProgress + (0.95f - startProgress) * frac
+                                ) else j
+                            }
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                renderError = e
+                pipe.fail(e)
+                if (e is CancellationException) throw e
+            }
+        }
+        try {
+            send(pipe.input)
+        } catch (e: Throwable) {
+            pipe.cancel()
+            producer.cancel()
+            val r = renderError
+            if (r != null && r !is CancellationException && e !is CancellationException) {
+                throw PrintFailure("PrintGo could not prepare the pages (${r.message ?: "unknown problem"}).", false)
+            }
+            throw e
+        }
+        producer.join()
+    }
+
     private suspend fun sendRaw(job: PrintJobEntity, printer: Printer, pdf: File, lang: RawLanguage) {
         // Many printers announce LPD (port 515) as well as raw 9100. LPD is a different protocol, so raw data
         // sent there comes out as a few lines of junk. Prefer 9100; speak real LPD only when 9100 is closed.
@@ -649,6 +716,15 @@ object PrintJobManager {
         }
         val via = if (useLpd) "LPD 515" else "port $port"
         update(job.id) { it.copy(method = "Network ($via) • ${lang.label}", statusMessage = "Preparing pages…", progress = 0.25f) }
+        if (!useLpd) {
+            // Port 9100: pages go to the printer while the next ones are being prepared.
+            streamRaw(job, lang, pdf, pjl = false, startProgress = 0.25f) { input ->
+                withContext(Dispatchers.IO) { Transports.sendRaw9100(printer.host, port, input) { } }
+            }
+            complete(job.id, "Sent to ${job.printerName}.")
+            return
+        }
+        // LPD needs the size of the whole job before the data, so it is prepared first.
         val tmp = File(appContext.cacheDir, "job_${job.id}.raw")
         try {
             withContext(Dispatchers.Default) { renderRawFile(job, lang, pdf, tmp, pjl = false) }
@@ -707,7 +783,10 @@ object PrintJobManager {
         return (shortMm * dpi / 25.4f).toInt() to (longMm * dpi / 25.4f).toInt()
     }
 
-    private fun renderPwg(job: PrintJobEntity, pdf: File, out: File, dpi: Int, grayscale: Boolean, twoSided: Boolean, copies: Int) {
+    private fun renderPwg(
+        job: PrintJobEntity, pdf: File, out: File, dpi: Int, grayscale: Boolean, twoSided: Boolean, copies: Int,
+        onPage: (Int, Int) -> Unit = { _, _ -> }
+    ) {
         val (ptW, ptH) = IppMedia.pointsFor(PaperSize(job.paperName, minOf(job.paperWidthMm, job.paperHeightMm), maxOf(job.paperWidthMm, job.paperHeightMm)))
         val tumble = twoSided && job.duplex == DuplexMode.TWO_SIDED_SHORT_EDGE.name
         val quality = when (job.quality) { PrintQuality.DRAFT.name -> 3; PrintQuality.HIGH.name -> 5; else -> 4 }
@@ -717,6 +796,7 @@ object PrintJobManager {
             out.outputStream().buffered(256 * 1024).use { os ->
                 PwgRasterEncoder.writeDocumentStart(os)
                 val (w, h) = rasterSize(job, dpi)
+                var done = 0
                 for (i in order) {
                     rowsFor(r, i, w, h).use { rows ->
                         val header = PwgRasterEncoder.buildPageHeader(
@@ -724,12 +804,16 @@ object PrintJobManager {
                         )
                         PwgRasterEncoder.writePage(os, rows, header, grayscale)
                     }
+                    onPage(++done, order.size)
                 }
             }
         }
     }
 
-    private fun renderUrf(job: PrintJobEntity, pdf: File, out: File, dpi: Int, grayscale: Boolean, twoSided: Boolean, copies: Int) {
+    private fun renderUrf(
+        job: PrintJobEntity, pdf: File, out: File, dpi: Int, grayscale: Boolean, twoSided: Boolean, copies: Int,
+        onPage: (Int, Int) -> Unit = { _, _ -> }
+    ) {
         val quality = when (job.quality) { PrintQuality.DRAFT.name -> 3; PrintQuality.HIGH.name -> 5; else -> 4 }
         val duplex = if (!twoSided) 0 else if (job.duplex == DuplexMode.TWO_SIDED_SHORT_EDGE.name) 2 else 1
         PdfPageRenderer(pdf).use { r ->
@@ -737,10 +821,12 @@ object PrintJobManager {
             out.outputStream().buffered(256 * 1024).use { os ->
                 UrfEncoder.writeDocumentStart(os, order.size)
                 val (w, h) = rasterSize(job, dpi)
+                var done = 0
                 for (i in order) {
                     rowsFor(r, i, w, h).use { rows ->
                         UrfEncoder.writePage(os, rows, dpi, grayscale, duplex, quality)
                     }
+                    onPage(++done, order.size)
                 }
             }
         }
@@ -781,9 +867,20 @@ object PrintJobManager {
      * Epson's own driver is used only when the user picks it under Printer driver.
      */
     private fun renderRawFile(job: PrintJobEntity, lang: RawLanguage, pdf: File, out: File, pjl: Boolean = false) {
+        out.outputStream().buffered(64 * 1024).use { os -> renderRawStream(job, lang, pdf, os, pjl) }
+    }
+
+    /**
+     * Writes the job in [lang] to [os], page after page. [onPage] is told (pages done, pages in total) and [os] is
+     * flushed after each page, so a connection reading the other end can pass every finished page on at once.
+     */
+    private fun renderRawStream(
+        job: PrintJobEntity, lang: RawLanguage, pdf: File, os: java.io.OutputStream, pjl: Boolean = false,
+        onPage: (Int, Int) -> Unit = { _, _ -> }
+    ) {
         val copies = job.copies.coerceIn(1, 99)
         val grayscale = job.colorMode == PrintColorMode.GRAYSCALE.name
-        out.outputStream().buffered(64 * 1024).use { os ->
+        run {
             when (lang) {
                 RawLanguage.PDF -> if (!pjl) {
                     pdf.inputStream().use { it.copyTo(os) }
@@ -802,14 +899,16 @@ object PrintJobManager {
                     // Copies are made by repeating the pages (ESC&l#X would print each sheet several times in a row).
                     PclEncoder.start(os, 1, duplexCode(job), PclEncoder.paperSizeCode(job.paperWidthMm, job.paperHeightMm), job.title)
                     val dpi = 300
+                    val (w, h) = rasterSize(job, dpi)
                     PdfPageRenderer(pdf).use { r ->
-                        var last: Bitmap? = null
-                        for (i in pageOrder(job, r.pageCount, copies, duplexCode(job) != 0)) {
-                            val bmp = if (i == NativeDrivers.BLANK) blankLike(last) else
-                                r.renderForPortraitPaper(i, (minOf(job.paperWidthMm, job.paperHeightMm) / 25.4f * dpi).toInt())
-                            PclEncoder.writePage(os, bmp, dpi, PclEncoder.logicalOffset300(job.paperWidthMm) * dpi / 300)
-                            last = bmp
-                            r.clearCache()
+                        val order = pageOrder(job, r.pageCount, copies, duplexCode(job) != 0)
+                        order.forEachIndexed { n, i ->
+                            // Rendered in bands straight into the encoder: no full-page bitmap per page.
+                            rowsFor(r, i, w, h).use { rows ->
+                                PclEncoder.writePage(os, rows, dpi, PclEncoder.logicalOffset300(job.paperWidthMm) * dpi / 300)
+                            }
+                            os.flush()
+                            onPage(n + 1, order.size)
                         }
                     }
                     PclEncoder.end(os)
@@ -820,13 +919,16 @@ object PrintJobManager {
                     val dpi = if (job.quality == PrintQuality.HIGH.name) 200 else 150
                     PdfPageRenderer(pdf).use { r ->
                         var last: Bitmap? = null
-                        pageOrder(job, r.pageCount, copies, duplexCode(job) != 0).forEachIndexed { n, i ->
+                        val order = pageOrder(job, r.pageCount, copies, duplexCode(job) != 0)
+                        order.forEachIndexed { n, i ->
                             val bmp = if (i == NativeDrivers.BLANK) blankLike(last) else
                                 r.renderForPortraitPaper(i, (minOf(job.paperWidthMm, job.paperHeightMm) / 25.4f * dpi).toInt())
                             // Page setup once: repeating it can push a two-sided printer onto a new sheet.
                             PostScriptEncoder.writePage(os, bmp, ptW, ptH, grayscale, 1, duplexCode(job), setup = n == 0)
                             last = bmp
                             r.clearCache()
+                            os.flush()
+                            onPage(n + 1, order.size)
                         }
                     }
                     PostScriptEncoder.end(os)
@@ -850,6 +952,8 @@ object PrintJobManager {
                             rowsFor(r, i, g.paperW, g.paperH).use { rows ->
                                 EscprEncoder.writePage(os, rows, g, n + 1, order.size - 1 - n, grayscale)
                             }
+                            os.flush()
+                            onPage(n + 1, order.size)
                         }
                     }
                     EscprEncoder.endJob(os)
@@ -927,22 +1031,18 @@ object PrintJobManager {
                     return
                 }
                 update(job.id) { it.copy(method = "USB • ${lang.label}", statusMessage = "Preparing pages…", progress = 0.25f) }
-                val tmp = File(appContext.cacheDir, "job_${job.id}.raw")
-                try {
-                    val pjl = "PJL" in PclEncoder.parseCmd(id)
-                    withContext(Dispatchers.Default) { renderRawFile(job, lang, pdf, tmp, pjl) }
-                    update(job.id) { it.copy(statusMessage = "Sending to printer…", progress = 0.6f) }
-                    val total = tmp.length().coerceAtLeast(1)
-                    var sent = 0L
+                val pjl = "PJL" in PclEncoder.parseCmd(id)
+                // Pages go over the cable while the next ones are being prepared.
+                streamRaw(job, lang, pdf, pjl, startProgress = 0.25f) { input ->
                     withContext(Dispatchers.IO) {
-                        for (c in fileChunks(tmp)) {
-                            s.write(c)
-                            sent += c.size
-                            val frac = sent.toFloat() / total
-                            scope.launch { update(job.id) { j -> j.copy(progress = 0.6f + 0.35f * frac) } }
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            s.write(buf, 0, n)
                         }
                     }
-                } finally { tmp.delete() }
+                }
             }
         } else {
             val lang = LanguagePicker.pick(null, job.printerName, prefs.bluetoothLanguage) ?: RawLanguage.ESCPOS

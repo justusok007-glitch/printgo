@@ -487,7 +487,8 @@ object SheetLayoutEngine {
         sheets: List<Sheet>,
         documents: List<PrintableDocument>,
         settings: PrintSettings,
-        outputFile: File
+        outputFile: File,
+        onSheet: (Int, Int) -> Unit = { _, _ -> }
     ): File = withContext(Dispatchers.Default) {
         val paddedSheets = padSheetsForDuplex(sheets, settings.duplex)
         // Pixels per point for page images inside the PDF: 1 pt = 1/72 inch, so 2.5 ≈ 180 dpi, 4 ≈ 288 dpi.
@@ -501,6 +502,7 @@ object SheetLayoutEngine {
             val pdfDoc = PdfDocument()
 
             val renderers = mutableMapOf<Int, PdfPageRenderer>()
+            var sheetsDone = 0
             try {
                 for (sheet in paddedSheets) {
                     coroutineContext.ensureActive()
@@ -553,6 +555,7 @@ object SheetLayoutEngine {
                     }
 
                     pdfDoc.finishPage(page)
+                    onSheet(++sheetsDone, paddedSheets.size)
                 }
 
                 FileOutputStream(outputFile).use { fos ->

@@ -28,22 +28,31 @@ object Transports {
     } catch (e: Exception) { false }
 
     fun sendRaw9100(host: String, port: Int, file: File, onProgress: (Float) -> Unit) {
+        val total = file.length().coerceAtLeast(1)
+        file.inputStream().use { input -> sendRaw9100(host, port, input) { sent -> onProgress(sent.toFloat() / total) } }
+    }
+
+    /**
+     * Sends everything [input] delivers to raw port 9100 (the data may still be being made while it is sent).
+     * [onSent] gets the number of bytes sent so far. A failure of [input] itself (the pages could not be made)
+     * is passed on unchanged; only connection problems become a [TransportException].
+     */
+    fun sendRaw9100(host: String, port: Int, input: java.io.InputStream, onSent: (Long) -> Unit) {
+        var sourceError: IOException? = null
         try {
             Socket().use { s ->
                 s.connect(InetSocketAddress(host, if (port > 0) port else 9100), 6000)
                 s.soTimeout = 15000
-                val total = file.length().coerceAtLeast(1)
+                s.tcpNoDelay = true
                 var sent = 0L
                 val out = s.getOutputStream()
-                file.inputStream().use { input ->
-                    val buf = ByteArray(8192)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        sent += n
-                        onProgress(sent.toFloat() / total)
-                    }
+                val buf = ByteArray(32 * 1024)
+                while (true) {
+                    val n = try { input.read(buf) } catch (e: IOException) { sourceError = e; throw e }
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                    sent += n
+                    onSent(sent)
                 }
                 out.flush()
                 // Close gracefully: half-close, then let the printer finish reading before the socket goes away,
@@ -52,6 +61,7 @@ object Transports {
                 drain(s, 5000)
             }
         } catch (e: IOException) {
+            sourceError?.let { throw it }
             throw TransportException("Could not reach the printer at $host. Check that it is on and on the same Wi-Fi.")
         }
     }

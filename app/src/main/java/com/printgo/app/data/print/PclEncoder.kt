@@ -37,33 +37,89 @@ object PclEncoder {
     fun logicalOffset300(widthMm: Int): Int = if (widthMm == 216 || widthMm == 215 || widthMm == 217) 75 else 71
 
     /** Writes one page as 1-bit (ordered-dither) raster at [dpi]. */
-    fun writePage(out: OutputStream, bmp: Bitmap, dpi: Int, leftSkipPx: Int = 0) {
+    fun writePage(out: OutputStream, bmp: Bitmap, dpi: Int, leftSkipPx: Int = 0) =
+        writePage(out, BitmapRowSource(bmp), dpi, leftSkipPx)
+
+    /**
+     * Writes one page as 1-bit (ordered-dither) raster at [dpi], a row at a time from [src] (no whole-page bitmap).
+     * Rows use PCL compression mode 2 (TIFF PackBits, understood by every PCL 5 LaserJet): trailing white is
+     * dropped and an all-white row costs only its row command. A text page shrinks from about 1 MB to a few
+     * tens of KB, so the printer gets the job much faster and starts printing sooner.
+     */
+    fun writePage(out: OutputStream, src: RowSource, dpi: Int, leftSkipPx: Int = 0) {
         out.esc("*t${dpi}R")
         out.esc("*r0F")
         out.esc("*p0x0Y")
-        val skip = leftSkipPx.coerceIn(0, (bmp.width - 8).coerceAtLeast(0))
-        val w = bmp.width
+        val w = src.width
+        val skip = leftSkipPx.coerceIn(0, (w - 8).coerceAtLeast(0))
         val outW = w - skip
         val bytesPerRow = (outW + 7) / 8
         out.esc("*r${outW}S")
         out.esc("*r1A")
-        out.esc("*b0M")
+        out.esc("*b2M")
         val px = IntArray(w)
+        val line = ByteArray(bytesPerRow)
+        val packed = ByteArray(bytesPerRow + bytesPerRow / 128 + 2)
         val bayer = intArrayOf(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
-        for (y in 0 until bmp.height) {
-            bmp.getPixels(px, 0, w, 0, y, w, 1)
-            val line = ByteArray(bytesPerRow)
+        for (y in 0 until src.height) {
+            src.readRow(y, px)
+            java.util.Arrays.fill(line, 0)
+            val brow = (y and 3) * 4
             for (x in 0 until outW) {
                 val p = px[x + skip]
                 val lum = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
-                val threshold = (bayer[(y and 3) * 4 + (x and 3)] * 16) + 8
-                if (lum < threshold) line[x shr 3] = (line[x shr 3].toInt() or (0x80 shr (x and 7))).toByte()
+                if (lum < bayer[brow + (x and 3)] * 16 + 8) line[x shr 3] = (line[x shr 3].toInt() or (0x80 shr (x and 7))).toByte()
             }
-            out.esc("*b${bytesPerRow}W")
-            out.write(line)
+            var used = bytesPerRow
+            while (used > 0 && line[used - 1].toInt() == 0) used--
+            val n = packBits(line, used, packed)
+            out.esc("*b${n}W")
+            if (n > 0) out.write(packed, 0, n)
         }
         out.esc("*rB")
         out.write(0x0C) // form feed
+    }
+
+    /**
+     * TIFF PackBits (PCL compression mode 2) of the first [len] bytes of [src] into [dst]; returns the encoded
+     * length. 0..127 = copy the next n+1 bytes; -1..-127 = repeat the next byte 1-n times.
+     */
+    fun packBits(src: ByteArray, len: Int, dst: ByteArray): Int {
+        var i = 0
+        var o = 0
+        while (i < len) {
+            var run = 1
+            while (i + run < len && run < 128 && src[i + run] == src[i]) run++
+            if (run >= 2) {
+                dst[o++] = (1 - run).toByte()
+                dst[o++] = src[i]
+                i += run
+            } else {
+                val start = i
+                var lit = 0
+                while (i < len && lit < 128) {
+                    if (i + 1 < len && src[i + 1] == src[i]) break
+                    i++; lit++
+                }
+                if (lit == 0) { i++; lit = 1 } // not reached: a repeat starts a run above
+                dst[o++] = (lit - 1).toByte()
+                System.arraycopy(src, start, dst, o, lit)
+                o += lit
+            }
+        }
+        return o
+    }
+
+    /** Decodes PackBits (tests). */
+    fun unpackBits(src: ByteArray, len: Int, outLen: Int): ByteArray {
+        val out = ByteArray(outLen)
+        var i = 0; var o = 0
+        while (i < len) {
+            val n = src[i++].toInt()
+            if (n >= 0) { System.arraycopy(src, i, out, o, n + 1); i += n + 1; o += n + 1 }
+            else if (n != -128) { val c = 1 - n; java.util.Arrays.fill(out, o, o + c, src[i++]); o += c }
+        }
+        return out
     }
 
     fun end(out: OutputStream) {

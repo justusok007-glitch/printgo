@@ -152,6 +152,15 @@ keep rules in `app/proguard-rules.pro`.
 6. **PJL** is added only when the device ID lists PJL; otherwise it prints as text.
 7. **PCL details**: send `ESC&l0E` (top margin 0) after orientation, skip the logical-page offset
    (71 dots @300 dpi for A sizes, 75 for US sizes), set raster width `ESC*r#S`.
+   Since v1.3.4 PCL rows use **compression mode 2** (`ESC*b2M`, TIFF PackBits, `PclEncoder.packBits`), trailing
+   white is trimmed and white rows are `ESC*b0W`; pages are read in bands (`openRows`), no full-page bitmap.
+   A text page went from ~1 MB to a few tens of KB (owner: big jobs were slow and the printer woke up but did not
+   start while PrintGo said "Sending to printer").
+13. **Streaming (v1.3.4)**: raw port 9100 and the USB printer interface get the pages **while they are rendered**
+   (`streamRaw` + `ChunkPipe`, max ~2 MB waiting), so printing starts after page 1. LPD (needs the size first),
+   IPP (Wi-Fi and IPP-USB, sent with Content-Length) and drivers still prepare a file first. Status shows
+   "Preparing page n of N…" (master PDF and raster), "Sending page n of N…" (streamed), and after an IPP upload
+   "Sent. Waiting for the printer to confirm…" (many printers answer only after reading the whole job).
 8. Raster outputs turn landscape sheets 90° anticlockwise so they fill portrait paper: PCL, PostScript and
    JPEG via `renderForPortraitPaper`; PWG, URF and ESC/P-R via the banded `openRows` (same rotation).
    ESC/POS is not rotated.
