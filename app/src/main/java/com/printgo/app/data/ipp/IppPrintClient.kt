@@ -281,7 +281,9 @@ class IppPrintClient(private val base: IppClient = IppClient()) {
         } catch (e: SSLException) {
             val fp = seen
             if (fp != null && pinnedFingerprint == null) IppSendResult.TlsUntrusted(fp)
-            else IppSendResult.Failed("Secure connection to the printer failed. Re-add the printer to trust its certificate again.", retryable = false)
+            else IppSendResult.Failed(
+                "The printer's security certificate has changed. Open Printers and tap the printer to confirm it.", retryable = false
+            )
         } catch (e: IOException) {
             if (uploaded) {
                 // Everything arrived; only the answer was lost. Sending again could print the job twice.

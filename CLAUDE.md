@@ -109,6 +109,11 @@ keep rules in `app/proguard-rules.pro`.
   The user's original photos are only read, never changed.
 - `data/discovery/` — mDNS Wi-Fi discovery (`_ipp`, `_ipps`, `_pdl-datastream`, `_printer`; prefers IPv4),
   `SnmpDeviceId` (IEEE-1284 device id over SNMP), USB, Bluetooth.
+- **IPPS certificates (v1.3.5)**: printers on the local network (`isPrivateLanAddress`) are trusted on first use:
+  `IppClient.certificateAccepted(pinned, seen)` accepts any certificate when none is remembered, the connect flow then
+  saves its fingerprint (`IppResult.Success.tlsFingerprint` → `updateTlsFingerprint`), and only a *different* later
+  certificate shows the "Printer certificate changed" sheet. Owner reported 2026-12-23 that the old "Trust Security
+  Certificate?" sheet on the M404/M405 looked like an error.
 - `res/xml/network_security_config.xml` — **allows plain HTTP**. Without it Android blocks every IPP request
   (this was the reason only the P2055dn on raw 9100 worked until v1.1.0). Never remove it.
 - `data/prefs/AppPreferences.kt` — app settings incl. `dataFormat` (AUTO/PDF/PWG/URF/JPEG for IPP) and

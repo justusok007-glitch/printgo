@@ -26,7 +26,9 @@ sealed interface IppResult {
     data class Success(
         val response: IppMessage,
         val responseTimeMs: Long,
-        val effectivePath: String
+        val effectivePath: String,
+        /** Certificate fingerprint seen on a secure (IPPS) connection, to remember for next time. */
+        val tlsFingerprint: String? = null
     ) : IppResult
 
     data class HttpError(val statusCode: Int, val message: String) : IppResult
@@ -154,7 +156,8 @@ class IppClient {
                     return IppResult.Success(
                         response = ippResponse,
                         responseTimeMs = responseTime,
-                        effectivePath = cleanPath
+                        effectivePath = cleanPath,
+                        tlsFingerprint = detectedFingerprint
                     )
                 }
             } catch (e: SocketTimeoutException) {
@@ -215,13 +218,11 @@ class IppClient {
                         val fingerprint = computeSha256Fingerprint(serverCert)
                         onFingerprintCaptured(fingerprint)
 
-                        if (pinnedFingerprint != null) {
-                            if (!fingerprint.equals(pinnedFingerprint, ignoreCase = true)) {
-                                throw CertificateException("Certificate fingerprint mismatch. Expected $pinnedFingerprint, got $fingerprint")
-                            }
-                        } else {
-                            // First time connect on private LAN: reject handshake so we trigger the trust dialog
-                            throw CertificateException("Untrusted certificate for private printer")
+                        // Printers on the home/office network always use a certificate they made themselves. The
+                        // first one is trusted and remembered (like CUPS does); only a later, different one is
+                        // refused, so the user is asked only when the printer's certificate really changed.
+                        if (!certificateAccepted(pinnedFingerprint, fingerprint)) {
+                            throw CertificateException("Certificate fingerprint mismatch. Expected $pinnedFingerprint, got $fingerprint")
                         }
                     }
 
@@ -247,6 +248,13 @@ class IppClient {
             if (h.startsWith("[") || !h.contains(':')) return h
             return "[" + h.replace("%", "%25") + "]"
         }
+
+        /**
+         * Trust on first use for printers on the local network: with nothing remembered yet ([pinned] null) the
+         * certificate is accepted; after that only the same certificate is.
+         */
+        fun certificateAccepted(pinned: String?, seen: String): Boolean =
+            pinned.isNullOrBlank() || seen.equals(pinned, ignoreCase = true)
 
         fun isPrivateLanAddress(host: String): Boolean {
             val h = host.trim().lowercase()

@@ -797,14 +797,15 @@ fun PrintersScreen(
                         }
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
-                            text = "Trust Security Certificate?",
+                            text = "Printer certificate changed",
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = HeadingNavy
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "${state.printer.name} is using a self-signed security certificate on your local network.",
+                            text = "${state.printer.name} is showing a different security certificate than last time. " +
+                                "This is normal after a printer reset or update. If nothing changed on the printer, tap Cancel.",
                             fontSize = 13.sp,
                             color = BodyGray,
                             textAlign = TextAlign.Center
@@ -829,7 +830,7 @@ fun PrintersScreen(
                         }
                         Spacer(modifier = Modifier.height(20.dp))
                         PrimaryButton(
-                            text = "Trust Certificate",
+                            text = "Trust new certificate",
                             onClick = {
                                 printerViewModel.trustTlsFingerprint(state.printer, state.fingerprint)
                             },

@@ -622,6 +622,11 @@ class PrinterViewModel(application: Application) : AndroidViewModel(application)
                     }
 
                     repository.savePrinter(updatedPrinter, caps)
+                    // Secure printer seen for the first time: remember its certificate (asked again only if it changes).
+                    val seenFp = ippResult.tlsFingerprint
+                    if (printer.protocol == PrinterProtocol.IPPS && pinnedFingerprint.isNullOrBlank() && seenFp != null) {
+                        repository.updateTlsFingerprint(updatedPrinter.id, seenFp)
+                    }
                     repository.updateLastUsed(updatedPrinter.id)
                     _selectedPrinter.value = updatedPrinter
                     _selectedPrinterCapabilities.value = CapabilitiesState.Ready(caps)
